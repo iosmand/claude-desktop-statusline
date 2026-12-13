@@ -1,0 +1,295 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+import type { Step } from '../types'
+
+const snap = atom({ plugin: 'usage-band', key: 'snap' } as const, null)
+const tps = atom({ plugin: 'usage-band', key: 'tps' } as const, null)
+const ttft = atom({ plugin: 'usage-band', key: 'ttft' } as const, null)
+
+const log = atom({ plugin: 'usage-band', key: 'log' } as const, [] as Step[], { shape: 'log-1' })
+const PANE = 'usage-log'
+
+const clock = (ms: number): string => {
+  const d = new Date(ms)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+const left = (iso: string | undefined, now: number): [string, string] => {
+  if (!iso || Number.isNaN(Date.parse(iso))) return ['', '']
+  const s = Math.max(0, Math.round((Date.parse(iso) - now) / 1000))
+  if (s >= 86400) return [`${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`, '']
+  if (s >= 3600) return [`${Math.floor(s / 3600)}h`, ` ${Math.floor((s % 3600) / 60)}m`]
+  return [`${Math.floor(s / 60)}m`, '']
+}
+
+const human = (n: number): string => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : `${n}`)
+
+const label = (kind: string): string =>
+  kind === 'five_hour' ? '5h' : kind === 'seven_day' ? '7d' : kind
+
+const color = (p: number): string =>
+  p < 50 ? '#3FA55B' : p < 70 ? '#E0B22E' : p < 85 ? '#EF8A2B' : '#E24B4A'
+
+const pctOf = (p: number): string => `${Math.max(p > 0 ? 3 : 0, Math.min(100, Math.round(p)))}%`
+
+export const register: Register = on => {
+  const steps: { end: number; out: number; dur: number; first: number }[] = []
+
+  on('session.start', async ($, e, next) => {
+    $.clock.every(60000, () => $.ui.invalidate('ui.render'))
+    await $.command.register({ name: 'usage-log', description: 'Open the usage log pane (cost, t/s, ttft per step)' })
+    void $.ui.open({ id: PANE, title: 'Usage log' })
+    const u = await $.session.usage({ breakdown: 'summary' })
+    const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
+    await update($, snap, () => ({
+      limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
+      usd: u.cost ? u.cost.usd : null,
+      ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
+    }))
+    return next(e)
+  })
+
+  on('session.measure', async ($, e, next) => {
+    const u = await $.session.usage({ breakdown: 'summary' })
+    const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
+    await update($, snap, () => ({
+      limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
+      usd: u.cost ? u.cost.usd : null,
+      ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
+    }))
+    return next(e)
+  })
+
+  on('command.run', { command: 'usage-log' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'Usage log' })
+    return { text: 'Usage log pane opened.' }
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    const t0 = await $.clock.now()
+    const stream = next(e)
+    let tFirst = 0
+    for await (const chunk of stream) {
+      if (tFirst === 0 && chunk.kind !== 'engine') tFirst = await $.clock.now()
+      yield chunk
+    }
+    const r = await stream.result
+    const t1 = await $.clock.now()
+    if (r.usage && r.usage.output_tokens > 0 && t1 > t0) {
+      steps.push({ end: t1, out: r.usage.output_tokens, dur: t1 - t0, first: tFirst > 0 ? tFirst - t0 : -1 })
+      const cut = t1 - 600000
+      while (steps.length > 0 && steps[0]!.end < cut) steps.shift()
+      const out = steps.reduce((x, y) => x + y.out, 0)
+      const dur = steps.reduce((x, y) => x + y.dur, 0)
+      await update($, tps, () => Math.round((out / (dur / 1000)) * 10) / 10)
+      const first = tFirst > 0 ? (tFirst - t0) / 1000 : null
+      const prev = await read($, snap)
+      const u = await $.session.usage({ breakdown: 'summary' })
+      const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
+      const usd = u.cost ? u.cost.usd : null
+      await update($, snap, () => ({
+        limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
+        usd,
+        ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
+      }))
+      const secs = (t1 - t0) / 1000
+      await update($, log, list =>
+        [
+          ...list,
+          {
+            at: t1,
+            model: String(e.model).replace(/^claude-/, ''),
+            turn: String(e.turnId).slice(-4),
+            idx: e.index,
+            agent: (e as any).agentId ? String((e as any).agentId).slice(0, 4) : '',
+            out: r.usage!.output_tokens,
+            secs: Math.round(secs * 10) / 10,
+            tps: Math.round((r.usage!.output_tokens / secs) * 10) / 10,
+            ttft: first === null ? null : Math.round(first * 10) / 10,
+            usd,
+            dUsd: usd !== null && prev !== null && prev.usd !== null ? usd - prev.usd : null,
+          },
+        ].slice(-200),
+      )
+      const firsts = steps.filter(x => x.first >= 0)
+      if (firsts.length > 0) {
+        const avg = firsts.reduce((x, y) => x + y.first, 0) / firsts.length / 1000
+        await update($, ttft, () => Math.round(avg * 10) / 10)
+      }
+    }
+    return r
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const s0 = await read($, snap)
+    if (e.surface !== 'desktop' || e.props.hasSurvey || s0 === null) return next(e)
+    const t0v = await read($, tps)
+    const tf0 = await read($, ttft)
+    const now = await $.clock.now()
+    const s = s0
+    const t = t0v
+    const tf = tf0
+    const ui: any = $.ui.resolve(e)
+    const { Box, Text } = ui
+    const Svg = ui.Svg
+
+    const quotas = s.limits.filter(r => r.kind === 'five_hour' || r.kind === 'seven_day')
+    const cp = s.ctx === null ? 0 : Math.min(100, (s.ctx.tokens / s.ctx.window) * 100)
+    const tpsText = t === null ? '--' : String(t)
+    const costText = s.usd === null ? '' : s.usd.toFixed(2)
+
+    type Spec = { bar: number; reset: boolean; tokens: boolean; tps: boolean; ttft: boolean }
+    const resetLen = (r: { resetsAt?: string }): number => {
+      const [b, d] = left(r.resetsAt, now)
+      return r.resetsAt ? 2 + b.length + d.length : 0
+    }
+    const est = (sp: Spec): number => {
+      // Proportional bold font + gaps: count every child gap and keep a generous safety margin.
+      const bar = sp.bar > 0 ? 3 : 0
+      const parts: number[] = []
+      if (s.ctx !== null) parts.push(3 + 1 + bar + 4 + (sp.tokens ? 1 + human(s.ctx.tokens).length + 1 : 0))
+      for (const r of quotas) parts.push(2 + 1 + bar + 4 + (sp.reset && r.resetsAt ? 1 + resetLen(r) + 2 : 0))
+      if (s.usd !== null) parts.push(2 + costText.length)
+      if (sp.tps) parts.push(2 + 1 + tpsText.length + 1 + 3 + 1)
+      if (sp.ttft) parts.push(4 + 1 + (tf === null ? 2 : String(tf).length) + 3)
+      return Math.ceil((parts.reduce((x, y) => x + y, 0) + 2 * (parts.length - 1) + 2) * 0.78)
+    }
+    const cols = e.props.bodyColumns - 2
+    const specs: Spec[] = [
+      { bar: 1, reset: true, tokens: true, tps: true, ttft: true },
+      { bar: 1, reset: true, tokens: true, tps: true, ttft: false },
+      { bar: 1, reset: true, tokens: false, tps: true, ttft: false },
+      { bar: 1, reset: false, tokens: false, tps: true, ttft: false },
+      { bar: 0, reset: true, tokens: true, tps: true, ttft: true },
+      { bar: 0, reset: true, tokens: false, tps: true, ttft: false },
+      { bar: 0, reset: false, tokens: false, tps: true, ttft: false },
+      { bar: 0, reset: false, tokens: false, tps: false, ttft: false },
+    ]
+    const sp: Spec = specs.find(x => est(x) <= cols) ?? specs[specs.length - 1]!
+
+    const vbar = (pct: number, c: string) => {
+      if (sp.bar === 0 || !Svg) return null
+      const u = Math.max(0, Math.min(1, pct / 100))
+      const fh = pct > 0 ? Math.max(3, 16 * u) : 0
+      const src =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6 16">' +
+        '<defs><clipPath id="t"><rect width="6" height="16" rx="3"/></clipPath></defs>' +
+        '<rect width="6" height="16" rx="3" fill="#8a8a85" fill-opacity="0.3"/>' +
+        '<rect x="0" y="' + (16 - fh) + '" width="6" height="' + fh + '" fill="' + c + '" clip-path="url(#t)"/>' +
+        '</svg>'
+      return <Svg source={src} alt={`${Math.round(pct)}% used`} width={6} height={16} />
+    }
+
+    const cards: any[] = []
+    if (s.ctx !== null) {
+      const cc = color(cp)
+      cards.push(
+        <Box key="ctx" gap={1} alignItems="center" flexGrow={1} flexShrink={0}>
+          <Text weight="bold" color="subtle">ctx</Text>
+          {vbar(cp, cc)}
+          <Text weight="bold" color={cc} tabular>{Math.round(cp)}%</Text>
+          {sp.tokens ? <Text dimColor size="footnote">{human(s.ctx.tokens)}</Text> : null}
+        </Box>,
+      )
+    }
+    for (const r of quotas) {
+      const c = color(r.percentUsed)
+      const [hb, hd] = left(r.resetsAt, now)
+      cards.push(
+        <Box key={r.kind} gap={1} alignItems="center" flexGrow={1} flexShrink={0}>
+          <Text weight="bold" color="subtle">{label(r.kind)}</Text>
+          {vbar(r.percentUsed, c)}
+          <Text weight="bold" color={c} tabular>{Math.round(r.percentUsed)}%</Text>
+          {sp.reset && r.resetsAt ? (
+            <Text size="footnote">
+              <Text dimColor>{'\u21BB'} </Text>
+              <Text weight="bold">{hb}</Text>
+              <Text dimColor>{hd}</Text>
+            </Text>
+          ) : null}
+        </Box>,
+      )
+    }
+    if (s.usd !== null) {
+      cards.push(
+        <Box key="usd" gap={1} alignItems="center">
+          <Text tabular>
+            <Text weight="bold">${costText.split('.')[0]}</Text>
+            <Text dimColor>.{costText.split('.')[1]}</Text>
+          </Text>
+        </Box>,
+      )
+    }
+    if (sp.tps) {
+      const gauge =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#9a9a94" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 12.5a6.5 6.5 0 1 1 11 0"/><path d="M8 9.5l3-3.5"/></svg>'
+      cards.push(
+        <Box key="tps" gap={1} alignItems="center">
+          {Svg ? <Svg source={gauge} alt="speed" width={14} height={14} /> : <Text dimColor>{'\u25D4'}</Text>}
+          <Text weight="bold" tabular>{tpsText}</Text>
+          <Text dimColor size="footnote">t/s</Text>
+        </Box>,
+      )
+      if (sp.ttft) {
+        const tfs = tf === null ? '--' : tf.toFixed(1)
+        cards.push(
+          <Box key="ttft" gap={1} alignItems="center">
+            <Text weight="bold" color="subtle">ttft</Text>
+            <Text tabular>
+              <Text weight="bold">{tfs.split('.')[0]}</Text>
+              <Text dimColor>{tf === null ? '' : `.${tfs.split('.')[1]}s`}</Text>
+            </Text>
+          </Box>,
+        )
+      }
+    }
+
+    return (
+      <Box gap={2} paddingX={1} alignItems="center" width="100%">
+        {cards}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const list = await read($, log)
+    const room = Math.max(1, (e.viewport?.rows ?? 24) - 6)
+    const rows = list.slice(-room).reverse()
+    const cell = (w: number, t: string, o: any = {}) => (
+      <Box minWidth={w}>
+        <Text tabular {...o}>{t}</Text>
+      </Box>
+    )
+    const sum = list.reduce((x, y) => x + (y.dUsd ?? 0), 0)
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Text dimColor size="footnote">
+          {list.length} steps logged \u00B7 \u0394$ sum {sum.toFixed(3)} \u00B7 newest first
+        </Text>
+        <Box gap={1}>
+          {cell(9, 'time', { dimColor: true })}
+          {cell(14, 'model', { dimColor: true })}
+          {cell(6, 'out', { dimColor: true })}
+          {cell(7, 't/s', { dimColor: true })}
+          {cell(6, 'ttft', { dimColor: true })}
+          {cell(8, '$ total', { dimColor: true })}
+          {cell(8, '\u0394$', { dimColor: true })}
+        </Box>
+        {list.length === 0 && <Text dimColor>No steps yet.</Text>}
+        {rows.map(r => (
+          <Box gap={1}>
+            {cell(9, clock(r.at))}
+            {cell(14, r.model + (r.agent ? ' \u00B7' + r.agent : ''), { dimColor: r.model.includes('haiku') ? false : true })}
+            {cell(6, String(r.out))}
+            {cell(7, r.tps.toFixed(1), { weight: 'bold' })}
+            {cell(6, r.ttft === null ? '--' : r.ttft.toFixed(1) + 's')}
+            {cell(8, r.usd === null ? '--' : r.usd.toFixed(3))}
+            {cell(8, r.dUsd === null ? '--' : '+' + r.dUsd.toFixed(3), { dimColor: true })}
+          </Box>
+        ))}
+      </Box>
+    )
+  })
+}
