@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, SessionUsage, Timer } from 'claude-code'
+import type { Register, RenderElement, SessionUsage, Timer } from 'claude-code'
 import type { Snap, Step } from '../types'
 
 const snap = atom({ plugin: 'usage-band', key: 'snap' } as const, null)
@@ -47,8 +47,6 @@ const color = (p: number): BarColor => {
   const r = Math.round(p)
   return r < 50 ? '#3FA55B' : r < 70 ? '#E0B22E' : r < 85 ? '#EF8A2B' : '#E24B4A'
 }
-
-const pctOf = (p: number): string => `${Math.max(p > 0 ? 3 : 0, Math.min(100, Math.round(p)))}%`
 
 export const register: Register = on => {
   const steps: { end: number; out: number; dur: number; first: number }[] = []
@@ -303,9 +301,8 @@ export const register: Register = on => {
                 model: stepModel,
                 turn: String(e.turnId).slice(-4),
                 idx: e.index,
-                agent: (e as any).agentId ? String((e as any).agentId).slice(0, 4) : '',
+                agent: e.agentId ? e.agentId.slice(0, 4) : '',
                 out: stepOut,
-                secs: Math.round(secs * 10) / 10,
                 tps: Math.round((stepOut / secs) * 10) / 10,
                 ttft: first === null ? null : Math.round(first * 10) / 10,
                 usd,
@@ -321,17 +318,12 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface !== 'desktop' || e.props.hasSurvey) return next(e)
-    const s0 = await read($, snap)
-    if (s0 === null) return next(e)
-    const t0v = await read($, tps)
-    const tf0 = await read($, ttft)
+    const s = await read($, snap)
+    if (s === null) return next(e)
+    const t = await read($, tps)
+    const tf = await read($, ttft)
     const now = await $.clock.now()
-    const s = s0
-    const t = t0v
-    const tf = tf0
-    const ui: any = $.ui.resolve(e)
-    const { Box, Text } = ui
-    const Svg = ui.Svg
+    const { Box, Text, Svg } = $.ui.resolve(e)
 
     const quotas = s.limits.filter(r => r.kind === 'five_hour' || r.kind === 'seven_day')
     const cp =
@@ -397,7 +389,7 @@ export const register: Register = on => {
       return <Svg source={src} alt={`${Math.round(clamped)}% used`} width={6} height={16} />
     }
 
-    const cards: any[] = []
+    const cards: RenderElement[] = []
     if (s.ctx !== null) {
       const cpRound = Math.round(cp)
       const cc = color(cpRound)
