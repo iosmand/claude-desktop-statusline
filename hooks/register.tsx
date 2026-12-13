@@ -28,8 +28,11 @@ const human = (n: number): string => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n 
 const label = (kind: string): string =>
   kind === 'five_hour' ? '5h' : kind === 'seven_day' ? '7d' : kind
 
-const color = (p: number): string =>
-  p < 50 ? '#3FA55B' : p < 70 ? '#E0B22E' : p < 85 ? '#EF8A2B' : '#E24B4A'
+const color = (p: number): string => {
+  if (!Number.isFinite(p)) return '#3FA55B'
+  const r = Math.round(p)
+  return r < 50 ? '#3FA55B' : r < 70 ? '#E0B22E' : r < 85 ? '#EF8A2B' : '#E24B4A'
+}
 
 const pctOf = (p: number): string => `${Math.max(p > 0 ? 3 : 0, Math.min(100, Math.round(p)))}%`
 
@@ -39,15 +42,45 @@ export const register: Register = on => {
   let sessionGen = 0
   let snapSeq = 0
   let latestSnap: { gen: number; seq: number; value: Snap } | null = null
+  let cachedWindow: { contextWindow: number; rawMaxTokens: number } | null = null
   let baseUsd: number | null = null
 
-  const toSnap = (u: SessionUsage): Snap => {
-    const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
+  type UsageLike = Pick<SessionUsage, 'context' | 'rateLimits' | 'cost'>
+
+  const cacheWindow = (gen: number, u: SessionUsage, allowFallback = false): void => {
+    if (gen !== sessionGen) return
+    const raw = u.context.breakdown?.rawMaxTokens
+    if (raw !== undefined && Number.isFinite(raw) && raw > 0) {
+      cachedWindow = { contextWindow: u.context.window, rawMaxTokens: raw }
+    } else if (allowFallback && Number.isFinite(u.context.window) && u.context.window > 0) {
+      cachedWindow = { contextWindow: u.context.window, rawMaxTokens: u.context.window }
+    }
+  }
+
+  const toSnap = (u: UsageLike, fallbackWin?: number): Snap => {
+    const raw = u.context.breakdown?.rawMaxTokens
+    const win =
+      raw !== undefined && Number.isFinite(raw) && raw > 0
+        ? raw
+        : fallbackWin !== undefined && Number.isFinite(fallbackWin) && fallbackWin > 0
+          ? fallbackWin
+          : u.context.window
     return {
       limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
       usd: u.cost ? u.cost.usd : null,
       ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
     }
+  }
+
+  const pruneSteps = (now: number): boolean => {
+    const cut = now - 600000
+    let write = 0
+    for (let i = 0; i < steps.length; i++) {
+      if (steps[i]!.end >= cut) steps[write++] = steps[i]!
+    }
+    const removed = write < steps.length
+    steps.length = write
+    return removed
   }
 
   const calcTps = (): number | null => {
@@ -63,10 +96,10 @@ export const register: Register = on => {
       : null
   }
 
-  const recordSnap = (gen: number, seq: number, u: SessionUsage): boolean => {
+  const recordSnap = (gen: number, seq: number, u: UsageLike, fallbackWin?: number): boolean => {
     if (gen !== sessionGen) return false
     if (latestSnap !== null && latestSnap.gen === gen && seq < latestSnap.seq) return false
-    latestSnap = { gen, seq, value: toSnap(u) }
+    latestSnap = { gen, seq, value: toSnap(u, fallbackWin) }
     return true
   }
 
@@ -80,9 +113,27 @@ export const register: Register = on => {
     tick = null
     try {
       tick = $.clock.every(60000, () => {
-        try {
-          $.ui.invalidate('ui.render')
-        } catch {}
+        if (steps.length === 0) {
+          try {
+            $.ui.invalidate('ui.render')
+          } catch {}
+          return
+        }
+        void (async () => {
+          try {
+            const gen = sessionGen
+            const now = await $.clock.now()
+            if (gen === sessionGen && pruneSteps(now)) {
+              await Promise.allSettled([
+                update($, tps, prev => (gen === sessionGen ? calcTps() : prev)),
+                update($, ttft, prev => (gen === sessionGen ? calcTtft() : prev)),
+              ])
+            }
+          } catch {}
+          try {
+            $.ui.invalidate('ui.render')
+          } catch {}
+        })()
       })
     } catch {}
     try {
@@ -94,6 +145,7 @@ export const register: Register = on => {
       const seq = ++snapSeq
       const u = await $.session.usage({ breakdown: 'summary' })
       if (gen === sessionGen) {
+        cacheWindow(gen, u)
         if (baseUsd === null && u.cost) baseUsd = u.cost.usd
         if (recordSnap(gen, seq, u)) await update($, snap, latestSnapUpdater)
       }
@@ -105,8 +157,25 @@ export const register: Register = on => {
     try {
       const gen = sessionGen
       const seq = ++snapSeq
-      const u = await $.session.usage({ breakdown: 'summary' })
-      if (recordSnap(gen, seq, u)) await update($, snap, latestSnapUpdater)
+      const hasCachedWin = cachedWindow !== null && cachedWindow.contextWindow === e.context.window
+      if (e.context.tokens === undefined || hasCachedWin) {
+        if (recordSnap(gen, seq, e, hasCachedWin ? cachedWindow!.rawMaxTokens : undefined)) {
+          await update($, snap, latestSnapUpdater)
+        }
+      } else {
+        let u: SessionUsage | null = null
+        try {
+          u = await $.session.usage({ breakdown: 'summary' })
+        } catch {}
+        if (gen === sessionGen) {
+          if (u !== null) {
+            cacheWindow(gen, u, true)
+            if (recordSnap(gen, seq, u)) await update($, snap, latestSnapUpdater)
+          } else if (recordSnap(gen, seq, e)) {
+            await update($, snap, latestSnapUpdater)
+          }
+        }
+      }
     } catch {}
     return next(e)
   })
@@ -115,6 +184,7 @@ export const register: Register = on => {
     const endGen = ++sessionGen
     snapSeq = 0
     latestSnap = null
+    cachedWindow = null
     steps.length = 0
     baseUsd = e.reason === 'clear' ? 0 : null
     if (e.reason === 'clear' || e.reason === 'resume') {
@@ -151,21 +221,20 @@ export const register: Register = on => {
     const stream = next(e)
     let tFirst: number | null = null
     for await (const chunk of stream) {
-      if (tFirst === null && t0 !== null && chunk.kind !== 'engine') {
+      yield chunk
+      if (tFirst === null && t0 !== null && chunk.kind !== 'engine' && chunk.kind !== 'stop') {
         try {
           tFirst = await $.clock.now()
         } catch {}
       }
-      yield chunk
     }
     const r = await stream.result
     try {
       const t1 = await $.clock.now()
       if (gen === sessionGen && t0 !== null && r.usage && r.usage.output_tokens > 0 && t1 > t0) {
-        const firstMs = tFirst !== null && tFirst >= t0 ? tFirst - t0 : -1
+        const firstMs = tFirst !== null ? Math.max(0, tFirst - t0) : -1
         steps.push({ end: t1, out: r.usage.output_tokens, dur: t1 - t0, first: firstMs })
-        const cut = t1 - 600000
-        while (steps.length > 0 && steps[0]!.end < cut) steps.shift()
+        pruneSteps(t1)
 
         await Promise.allSettled([
           update($, tps, prev => (gen === sessionGen ? calcTps() : prev)),
@@ -182,6 +251,7 @@ export const register: Register = on => {
         } catch {}
         if (gen !== sessionGen) return r
         if (u !== null) {
+          cacheWindow(gen, u)
           usd = u.cost ? u.cost.usd : null
           if (recordSnap(gen, seq, u)) {
             try {
@@ -193,6 +263,7 @@ export const register: Register = on => {
         if (gen !== sessionGen) return r
         const secs = (t1 - t0) / 1000
         const stepOut = r.usage.output_tokens
+        const stepModel = String(r.usage.model || e.model).replace(/^claude-/, '')
         try {
           await update($, log, list => {
             if (gen !== sessionGen) return list
@@ -208,7 +279,7 @@ export const register: Register = on => {
               ...list,
               {
                 at: t1,
-                model: String(e.model).replace(/^claude-/, ''),
+                model: stepModel,
                 turn: String(e.turnId).slice(-4),
                 idx: e.index,
                 agent: (e as any).agentId ? String((e as any).agentId).slice(0, 4) : '',
@@ -242,7 +313,13 @@ export const register: Register = on => {
     const Svg = ui.Svg
 
     const quotas = s.limits.filter(r => r.kind === 'five_hour' || r.kind === 'seven_day')
-    const cp = s.ctx === null ? 0 : Math.min(100, (s.ctx.tokens / s.ctx.window) * 100)
+    const cp =
+      s.ctx === null ||
+      !Number.isFinite(s.ctx.window) ||
+      s.ctx.window <= 0 ||
+      !Number.isFinite(s.ctx.tokens)
+        ? 0
+        : Math.max(0, Math.min(100, (s.ctx.tokens / s.ctx.window) * 100))
     const tpsText = t === null ? '--' : String(t)
     const costText = s.usd === null ? '' : s.usd.toFixed(2)
 
@@ -277,37 +354,41 @@ export const register: Register = on => {
 
     const vbar = (pct: number, c: string) => {
       if (sp.bar === 0 || !Svg) return null
-      const u = Math.max(0, Math.min(1, pct / 100))
-      const fh = pct > 0 ? Math.max(3, 16 * u) : 0
+      const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0
+      const u = clamped / 100
+      const fh = clamped > 0 ? Math.max(3, 16 * u) : 0
       const src =
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6 16">' +
         '<defs><clipPath id="t"><rect width="6" height="16" rx="3"/></clipPath></defs>' +
         '<rect width="6" height="16" rx="3" fill="#8a8a85" fill-opacity="0.3"/>' +
         '<rect x="0" y="' + (16 - fh) + '" width="6" height="' + fh + '" fill="' + c + '" clip-path="url(#t)"/>' +
         '</svg>'
-      return <Svg source={src} alt={`${Math.round(pct)}% used`} width={6} height={16} />
+      return <Svg source={src} alt={`${Math.round(clamped)}% used`} width={6} height={16} />
     }
 
     const cards: any[] = []
     if (s.ctx !== null) {
-      const cc = color(cp)
+      const cpRound = Math.round(cp)
+      const cc = color(cpRound)
       cards.push(
         <Box key="ctx" gap={1} alignItems="center" flexGrow={1} flexShrink={0}>
           <Text weight="bold" color="subtle">ctx</Text>
           {vbar(cp, cc)}
-          <Text weight="bold" color={cc} tabular>{Math.round(cp)}%</Text>
+          <Text weight="bold" color={cc} tabular>{cpRound}%</Text>
           {sp.tokens ? <Text dimColor size="footnote">{human(s.ctx.tokens)}</Text> : null}
         </Box>,
       )
     }
     for (const r of quotas) {
-      const c = color(r.percentUsed)
+      const rp = Number.isFinite(r.percentUsed) ? Math.max(0, r.percentUsed) : 0
+      const rpRound = Math.round(rp)
+      const c = color(rpRound)
       const [hb, hd] = left(r.resetsAt, now)
       cards.push(
         <Box key={r.kind} gap={1} alignItems="center" flexGrow={1} flexShrink={0}>
           <Text weight="bold" color="subtle">{label(r.kind)}</Text>
-          {vbar(r.percentUsed, c)}
-          <Text weight="bold" color={c} tabular>{Math.round(r.percentUsed)}%</Text>
+          {vbar(rp, c)}
+          <Text weight="bold" color={c} tabular>{rpRound}%</Text>
           {sp.reset && r.resetsAt ? (
             <Text size="footnote">
               <Text dimColor>{'\u21BB'} </Text>
