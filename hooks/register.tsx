@@ -38,7 +38,7 @@ export const register: Register = on => {
   let tick: Timer | null = null
   let sessionGen = 0
   let snapSeq = 0
-  let appliedSnapSeq = 0
+  let latestSnap: { gen: number; seq: number; value: Snap } | null = null
   let baseUsd: number | null = null
 
   const toSnap = (u: SessionUsage): Snap => {
@@ -50,13 +50,28 @@ export const register: Register = on => {
     }
   }
 
-  const snapUpdater =
-    (gen: number, seq: number, nextSnap: Snap) =>
-    (prev: Snap | null): Snap | null => {
-      if (gen !== sessionGen || seq < appliedSnapSeq) return prev
-      appliedSnapSeq = seq
-      return nextSnap
-    }
+  const calcTps = (): number | null => {
+    const out = steps.reduce((x, y) => x + y.out, 0)
+    const dur = steps.reduce((x, y) => x + y.dur, 0)
+    return dur > 0 ? Math.round((out / (dur / 1000)) * 10) / 10 : null
+  }
+
+  const calcTtft = (): number | null => {
+    const firsts = steps.filter(x => x.first >= 0)
+    return firsts.length > 0
+      ? Math.round((firsts.reduce((x, y) => x + y.first, 0) / firsts.length / 1000) * 10) / 10
+      : null
+  }
+
+  const recordSnap = (gen: number, seq: number, u: SessionUsage): boolean => {
+    if (gen !== sessionGen) return false
+    if (latestSnap !== null && latestSnap.gen === gen && seq < latestSnap.seq) return false
+    latestSnap = { gen, seq, value: toSnap(u) }
+    return true
+  }
+
+  const latestSnapUpdater = (prev: Snap | null): Snap | null =>
+    latestSnap !== null && latestSnap.gen === sessionGen ? latestSnap.value : prev
 
   on('session.start', async ($, e, next) => {
     try {
@@ -80,7 +95,7 @@ export const register: Register = on => {
       const u = await $.session.usage({ breakdown: 'summary' })
       if (gen === sessionGen) {
         if (baseUsd === null && u.cost) baseUsd = u.cost.usd
-        if (seq >= appliedSnapSeq) await update($, snap, snapUpdater(gen, seq, toSnap(u)))
+        if (recordSnap(gen, seq, u)) await update($, snap, latestSnapUpdater)
       }
     } catch {}
     return next(e)
@@ -91,9 +106,7 @@ export const register: Register = on => {
       const gen = sessionGen
       const seq = ++snapSeq
       const u = await $.session.usage({ breakdown: 'summary' })
-      if (gen === sessionGen && seq >= appliedSnapSeq) {
-        await update($, snap, snapUpdater(gen, seq, toSnap(u)))
-      }
+      if (recordSnap(gen, seq, u)) await update($, snap, latestSnapUpdater)
     } catch {}
     return next(e)
   })
@@ -101,12 +114,12 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     const endGen = ++sessionGen
     snapSeq = 0
-    appliedSnapSeq = 0
+    latestSnap = null
     steps.length = 0
     baseUsd = e.reason === 'clear' ? 0 : null
     if (e.reason === 'clear' || e.reason === 'resume') {
       await Promise.allSettled([
-        update($, snap, prev => (sessionGen === endGen && appliedSnapSeq === 0 ? null : prev)),
+        update($, snap, prev => (sessionGen === endGen ? (latestSnap?.gen === endGen ? latestSnap.value : null) : prev)),
         update($, tps, prev => (sessionGen === endGen && steps.length === 0 ? null : prev)),
         update($, ttft, prev => (sessionGen === endGen && steps.length === 0 ? null : prev)),
         update($, log, prev => (sessionGen === endGen && steps.length === 0 ? [] : prev)),
@@ -153,16 +166,12 @@ export const register: Register = on => {
         steps.push({ end: t1, out: r.usage.output_tokens, dur: t1 - t0, first: firstMs })
         const cut = t1 - 600000
         while (steps.length > 0 && steps[0]!.end < cut) steps.shift()
-        const out = steps.reduce((x, y) => x + y.out, 0)
-        const dur = steps.reduce((x, y) => x + y.dur, 0)
-        const nextTps = Math.round((out / (dur / 1000)) * 10) / 10
-        const firsts = steps.filter(x => x.first >= 0)
-        const nextTtft =
-          firsts.length > 0 ? Math.round((firsts.reduce((x, y) => x + y.first, 0) / firsts.length / 1000) * 10) / 10 : null
 
-        try {
-          await update($, tps, prev => (gen === sessionGen ? nextTps : prev))
-        } catch {}
+        await Promise.allSettled([
+          update($, tps, prev => (gen === sessionGen ? calcTps() : prev)),
+          update($, ttft, prev => (gen === sessionGen ? calcTtft() : prev)),
+        ])
+        if (gen !== sessionGen) return r
 
         const first = firstMs >= 0 ? firstMs / 1000 : null
         let usd: number | null = null
@@ -174,9 +183,9 @@ export const register: Register = on => {
         if (gen !== sessionGen) return r
         if (u !== null) {
           usd = u.cost ? u.cost.usd : null
-          if (seq >= appliedSnapSeq) {
+          if (recordSnap(gen, seq, u)) {
             try {
-              await update($, snap, snapUpdater(gen, seq, toSnap(u)))
+              await update($, snap, latestSnapUpdater)
             } catch {}
           }
         }
@@ -213,12 +222,6 @@ export const register: Register = on => {
             ].slice(-200)
           })
         } catch {}
-
-        if (nextTtft !== null && gen === sessionGen) {
-          try {
-            await update($, ttft, prev => (gen === sessionGen ? nextTtft : prev))
-          } catch {}
-        }
       }
     } catch {}
     return r
