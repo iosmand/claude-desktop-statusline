@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, SessionUsage, TextProps, Timer } from 'claude-code'
+import type { Register, SessionUsage, Timer } from 'claude-code'
 import type { Snap, Step } from '../types'
 
 const snap = atom({ plugin: 'usage-band', key: 'snap' } as const, null)
@@ -499,43 +499,59 @@ export const register: Register = on => {
       )
     }
 
-    const rows = [...list].reverse()
-    const cell = (w: number, t: string, o: TextProps = {}) => (
-      <Box width={w} flexShrink={0}>
-        <Text tabular wrap="truncate-end" {...o}>{t}</Text>
-      </Box>
-    )
+    const seen = new Map<string, number>()
+    const rows = list
+      .map(r => {
+        const base = `${r.at}-${r.turn}-${r.idx}-${r.agent}`
+        const n = seen.get(base) ?? 0
+        seen.set(base, n + 1)
+        return { r, key: n === 0 ? base : `${base}-${n}` }
+      })
+      .reverse()
+    const fit = (s: string, w: number): string =>
+      s.length > w ? `${s.slice(0, Math.max(0, w - 1))}\u2026` : s.padEnd(w)
+    const header = `${fit('time', 9)} ${fit('model', 14)} ${fit('out', 6)} ${fit('t/s', 7)} ${fit('ttft', 6)} ${fit('$ total', 8)} ${fit('\u0394$', 8)}`
     return (
       <Box flexDirection="column" gap={1}>
         <Text dimColor size="footnote">
           {`${stepLabel} logged \u00B7 \u0394$ sum ${sum.toFixed(3)} \u00B7 newest first`}
         </Text>
         <Box flexDirection="column" overflowX="scroll">
-          <Box gap={1}>
-            {cell(9, 'time', { dimColor: true })}
-            {cell(14, 'model', { dimColor: true })}
-            {cell(6, 'out', { dimColor: true })}
-            {cell(7, 't/s', { dimColor: true })}
-            {cell(6, 'ttft', { dimColor: true })}
-            {cell(8, '$ total', { dimColor: true })}
-            {cell(8, '\u0394$', { dimColor: true })}
-          </Box>
+          <Text dimColor mono>{header}</Text>
           {list.length === 0 ? (
             <Text dimColor>No steps yet.</Text>
           ) : (
-            rows.map((r, i) => (
-              <Box key={`${r.at}-${r.turn}-${r.idx}-${i}`} gap={1}>
-                {cell(9, clock(r.at))}
-                {cell(14, r.model + (r.agent ? ' \u00B7' + r.agent : ''), {
-                  dimColor: r.model.includes('haiku') || Boolean(r.agent),
-                })}
-                {cell(6, String(r.out))}
-                {cell(7, r.tps.toFixed(1), { weight: 'bold' })}
-                {cell(6, r.ttft === null ? '--' : r.ttft.toFixed(1) + 's')}
-                {cell(8, r.usd === null ? '--' : r.usd.toFixed(3))}
-                {cell(8, r.dUsd === null ? '--' : `${r.dUsd >= 0 ? '+' : ''}${r.dUsd.toFixed(3)}`, { dimColor: true })}
-              </Box>
-            ))
+            rows.map(({ r, key }) => {
+              const time = fit(clock(r.at), 9)
+              const model = fit(r.model + (r.agent ? ` \u00B7${r.agent}` : ''), 14)
+              const dimModel = r.model.toLowerCase().includes('haiku') || Boolean(r.agent)
+              const out = fit(String(r.out), 6)
+              const speed = fit(r.tps.toFixed(1), 7)
+              const ttftText = fit(r.ttft === null ? '--' : `${r.ttft.toFixed(1)}s`, 6)
+              const usdText = fit(r.usd === null ? '--' : r.usd.toFixed(3), 8)
+              const dUsdText = fit(r.dUsd === null ? '--' : `${r.dUsd >= 0 ? '+' : ''}${r.dUsd.toFixed(3)}`, 8)
+              return (
+                <Box key={key}>
+                  {dimModel ? (
+                    <Text mono>
+                      {`${time} `}
+                      <Text dimColor>{model}</Text>
+                      {` ${out} `}
+                      <Text weight="bold">{speed}</Text>
+                      {` ${ttftText} ${usdText} `}
+                      <Text dimColor>{dUsdText}</Text>
+                    </Text>
+                  ) : (
+                    <Text mono>
+                      {`${time} ${model} ${out} `}
+                      <Text weight="bold">{speed}</Text>
+                      {` ${ttftText} ${usdText} `}
+                      <Text dimColor>{dUsdText}</Text>
+                    </Text>
+                  )}
+                </Box>
+              )
+            })
           )}
         </Box>
       </Box>
