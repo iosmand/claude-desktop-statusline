@@ -1,1 +1,1 @@
-{ "name": "usage-band", "version": "0.1.0", "description": "Prompt-above band with ctx, 5h/7d quota, estimated session cost, t/s, ttft, and /usage-log pane", "types": "./types/index.d.ts" }
+{ "name": "usage-band", "version": "0.2.0", "description": "Prompt-above band with ctx, 5h/7d quota, estimated session cost, t/s, ttft, and /usage-log pane", "types": "./types/index.d.ts" }
