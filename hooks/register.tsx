@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, SessionUsage, Timer } from 'claude-code'
+import type { Register, SessionUsage, TextProps, Timer } from 'claude-code'
 import type { Snap, Step } from '../types'
 
 const snap = atom({ plugin: 'usage-band', key: 'snap' } as const, null)
@@ -153,7 +153,6 @@ export const register: Register = on => {
     try {
       await $.command.register({ name: 'usage-log', description: 'Open the usage log pane (cost, t/s, ttft per step)' })
     } catch {}
-    void $.ui.open({ id: PANE, title: 'Usage log' }).catch(() => {})
     try {
       const gen = sessionGen
       const seq = ++snapSeq
@@ -219,10 +218,18 @@ export const register: Register = on => {
 
   on('command.run', { command: 'usage-log' }, async $ => {
     try {
-      await $.ui.open({ id: PANE, title: 'Usage log' })
-      return { text: 'Usage log pane opened.' }
+      const opened = await $.ui.open({ id: PANE, title: 'Usage log' })
+      if (!opened.isPlaced) {
+        return {
+          text: opened.reason
+            ? `Usage log pane not placed: ${opened.reason}`
+            : 'Usage log pane not placed on this surface.',
+          isTextDisplayOnly: true,
+        }
+      }
+      return { text: 'Usage log pane opened.', isTextDisplayOnly: true }
     } catch {
-      return { text: 'Could not open usage log pane.' }
+      return { text: 'Could not open usage log pane.', isTextDisplayOnly: true }
     }
   })
 
@@ -469,40 +476,68 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const list = await read($, log)
-    const room = Math.max(1, (e.viewport?.rows ?? 24) - 6)
-    const rows = list.slice(-room).reverse()
-    const cell = (w: number, t: string, o: any = {}) => (
-      <Box minWidth={w}>
-        <Text tabular {...o}>{t}</Text>
+    const sum = list.reduce((x, y) => x + (y.dUsd !== null && Number.isFinite(y.dUsd) ? y.dUsd : 0), 0)
+    const stepLabel = `${list.length} ${list.length === 1 ? 'step' : 'steps'}`
+
+    if (e.props.placement === 'widget') {
+      const latest = list[list.length - 1]
+      return (
+        <Box flexDirection="column">
+          <Text size="footnote" tabular wrap="truncate-end">
+            <Text weight="bold">{stepLabel}</Text>
+            <Text dimColor>{` \u00B7 \u0394$${sum.toFixed(3)}`}</Text>
+          </Text>
+          {latest ? (
+            <Text size="footnote" tabular wrap="truncate-end">
+              <Text weight="bold">{latest.tps.toFixed(1)}</Text>
+              <Text dimColor>{` t/s \u00B7 ttft ${latest.ttft === null ? '--' : `${latest.ttft.toFixed(1)}s`}`}</Text>
+            </Text>
+          ) : (
+            <Text dimColor size="footnote" wrap="truncate-end">No steps yet.</Text>
+          )}
+        </Box>
+      )
+    }
+
+    const rows = [...list].reverse()
+    const cell = (w: number, t: string, o: TextProps = {}) => (
+      <Box width={w} flexShrink={0}>
+        <Text tabular wrap="truncate-end" {...o}>{t}</Text>
       </Box>
     )
-    const sum = list.reduce((x, y) => x + (y.dUsd ?? 0), 0)
     return (
       <Box flexDirection="column" gap={1}>
         <Text dimColor size="footnote">
-          {list.length} steps logged \u00B7 \u0394$ sum {sum.toFixed(3)} \u00B7 newest first
+          {`${stepLabel} logged \u00B7 \u0394$ sum ${sum.toFixed(3)} \u00B7 newest first`}
         </Text>
-        <Box gap={1}>
-          {cell(9, 'time', { dimColor: true })}
-          {cell(14, 'model', { dimColor: true })}
-          {cell(6, 'out', { dimColor: true })}
-          {cell(7, 't/s', { dimColor: true })}
-          {cell(6, 'ttft', { dimColor: true })}
-          {cell(8, '$ total', { dimColor: true })}
-          {cell(8, '\u0394$', { dimColor: true })}
-        </Box>
-        {list.length === 0 && <Text dimColor>No steps yet.</Text>}
-        {rows.map(r => (
+        <Box flexDirection="column" overflowX="scroll">
           <Box gap={1}>
-            {cell(9, clock(r.at))}
-            {cell(14, r.model + (r.agent ? ' \u00B7' + r.agent : ''), { dimColor: r.model.includes('haiku') ? false : true })}
-            {cell(6, String(r.out))}
-            {cell(7, r.tps.toFixed(1), { weight: 'bold' })}
-            {cell(6, r.ttft === null ? '--' : r.ttft.toFixed(1) + 's')}
-            {cell(8, r.usd === null ? '--' : r.usd.toFixed(3))}
-            {cell(8, r.dUsd === null ? '--' : `${r.dUsd >= 0 ? '+' : ''}${r.dUsd.toFixed(3)}`, { dimColor: true })}
+            {cell(9, 'time', { dimColor: true })}
+            {cell(14, 'model', { dimColor: true })}
+            {cell(6, 'out', { dimColor: true })}
+            {cell(7, 't/s', { dimColor: true })}
+            {cell(6, 'ttft', { dimColor: true })}
+            {cell(8, '$ total', { dimColor: true })}
+            {cell(8, '\u0394$', { dimColor: true })}
           </Box>
-        ))}
+          {list.length === 0 ? (
+            <Text dimColor>No steps yet.</Text>
+          ) : (
+            rows.map((r, i) => (
+              <Box key={`${r.at}-${r.turn}-${r.idx}-${i}`} gap={1}>
+                {cell(9, clock(r.at))}
+                {cell(14, r.model + (r.agent ? ' \u00B7' + r.agent : ''), {
+                  dimColor: r.model.includes('haiku') || Boolean(r.agent),
+                })}
+                {cell(6, String(r.out))}
+                {cell(7, r.tps.toFixed(1), { weight: 'bold' })}
+                {cell(6, r.ttft === null ? '--' : r.ttft.toFixed(1) + 's')}
+                {cell(8, r.usd === null ? '--' : r.usd.toFixed(3))}
+                {cell(8, r.dUsd === null ? '--' : `${r.dUsd >= 0 ? '+' : ''}${r.dUsd.toFixed(3)}`, { dimColor: true })}
+              </Box>
+            ))
+          )}
+        </Box>
       </Box>
     )
   })
