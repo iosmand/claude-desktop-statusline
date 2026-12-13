@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
-import type { Step } from '../types'
+import type { Register, SessionUsage, Timer } from 'claude-code'
+import type { Snap, Step } from '../types'
 
 const snap = atom({ plugin: 'usage-band', key: 'snap' } as const, null)
 const tps = atom({ plugin: 'usage-band', key: 'tps' } as const, null)
@@ -35,95 +35,199 @@ const pctOf = (p: number): string => `${Math.max(p > 0 ? 3 : 0, Math.min(100, Ma
 
 export const register: Register = on => {
   const steps: { end: number; out: number; dur: number; first: number }[] = []
+  let tick: Timer | null = null
+  let sessionGen = 0
+  let snapSeq = 0
+  let appliedSnapSeq = 0
+  let baseUsd: number | null = null
 
-  on('session.start', async ($, e, next) => {
-    $.clock.every(60000, () => $.ui.invalidate('ui.render'))
-    await $.command.register({ name: 'usage-log', description: 'Open the usage log pane (cost, t/s, ttft per step)' })
-    void $.ui.open({ id: PANE, title: 'Usage log' })
-    const u = await $.session.usage({ breakdown: 'summary' })
+  const toSnap = (u: SessionUsage): Snap => {
     const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
-    await update($, snap, () => ({
+    return {
       limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
       usd: u.cost ? u.cost.usd : null,
       ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
-    }))
+    }
+  }
+
+  const snapUpdater =
+    (gen: number, seq: number, nextSnap: Snap) =>
+    (prev: Snap | null): Snap | null => {
+      if (gen !== sessionGen || seq < appliedSnapSeq) return prev
+      appliedSnapSeq = seq
+      return nextSnap
+    }
+
+  on('session.start', async ($, e, next) => {
+    try {
+      tick?.cancel()
+    } catch {}
+    tick = null
+    try {
+      tick = $.clock.every(60000, () => {
+        try {
+          $.ui.invalidate('ui.render')
+        } catch {}
+      })
+    } catch {}
+    try {
+      await $.command.register({ name: 'usage-log', description: 'Open the usage log pane (cost, t/s, ttft per step)' })
+    } catch {}
+    void $.ui.open({ id: PANE, title: 'Usage log' }).catch(() => {})
+    try {
+      const gen = sessionGen
+      const seq = ++snapSeq
+      const u = await $.session.usage({ breakdown: 'summary' })
+      if (gen === sessionGen) {
+        if (baseUsd === null && u.cost) baseUsd = u.cost.usd
+        if (seq >= appliedSnapSeq) await update($, snap, snapUpdater(gen, seq, toSnap(u)))
+      }
+    } catch {}
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    const u = await $.session.usage({ breakdown: 'summary' })
-    const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
-    await update($, snap, () => ({
-      limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
-      usd: u.cost ? u.cost.usd : null,
-      ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
-    }))
+    try {
+      const gen = sessionGen
+      const seq = ++snapSeq
+      const u = await $.session.usage({ breakdown: 'summary' })
+      if (gen === sessionGen && seq >= appliedSnapSeq) {
+        await update($, snap, snapUpdater(gen, seq, toSnap(u)))
+      }
+    } catch {}
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    const endGen = ++sessionGen
+    snapSeq = 0
+    appliedSnapSeq = 0
+    steps.length = 0
+    baseUsd = e.reason === 'clear' ? 0 : null
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      await Promise.allSettled([
+        update($, snap, prev => (sessionGen === endGen && appliedSnapSeq === 0 ? null : prev)),
+        update($, tps, prev => (sessionGen === endGen && steps.length === 0 ? null : prev)),
+        update($, ttft, prev => (sessionGen === endGen && steps.length === 0 ? null : prev)),
+        update($, log, prev => (sessionGen === endGen && steps.length === 0 ? [] : prev)),
+      ])
+    } else {
+      try {
+        tick?.cancel()
+      } catch {}
+      tick = null
+    }
     return next(e)
   })
 
   on('command.run', { command: 'usage-log' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'Usage log' })
-    return { text: 'Usage log pane opened.' }
+    try {
+      await $.ui.open({ id: PANE, title: 'Usage log' })
+      return { text: 'Usage log pane opened.' }
+    } catch {
+      return { text: 'Could not open usage log pane.' }
+    }
   })
 
   on('turn.step', async function* ($, e, next) {
-    const t0 = await $.clock.now()
+    const gen = sessionGen
+    let t0: number | null = null
+    try {
+      t0 = await $.clock.now()
+    } catch {}
     const stream = next(e)
-    let tFirst = 0
+    let tFirst: number | null = null
     for await (const chunk of stream) {
-      if (tFirst === 0 && chunk.kind !== 'engine') tFirst = await $.clock.now()
+      if (tFirst === null && t0 !== null && chunk.kind !== 'engine') {
+        try {
+          tFirst = await $.clock.now()
+        } catch {}
+      }
       yield chunk
     }
     const r = await stream.result
-    const t1 = await $.clock.now()
-    if (r.usage && r.usage.output_tokens > 0 && t1 > t0) {
-      steps.push({ end: t1, out: r.usage.output_tokens, dur: t1 - t0, first: tFirst > 0 ? tFirst - t0 : -1 })
-      const cut = t1 - 600000
-      while (steps.length > 0 && steps[0]!.end < cut) steps.shift()
-      const out = steps.reduce((x, y) => x + y.out, 0)
-      const dur = steps.reduce((x, y) => x + y.dur, 0)
-      await update($, tps, () => Math.round((out / (dur / 1000)) * 10) / 10)
-      const first = tFirst > 0 ? (tFirst - t0) / 1000 : null
-      const prev = await read($, snap)
-      const u = await $.session.usage({ breakdown: 'summary' })
-      const win = u.context.breakdown ? u.context.breakdown.rawMaxTokens : u.context.window
-      const usd = u.cost ? u.cost.usd : null
-      await update($, snap, () => ({
-        limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
-        usd,
-        ctx: u.context.tokens === undefined ? null : { tokens: u.context.tokens, window: win },
-      }))
-      const secs = (t1 - t0) / 1000
-      await update($, log, list =>
-        [
-          ...list,
-          {
-            at: t1,
-            model: String(e.model).replace(/^claude-/, ''),
-            turn: String(e.turnId).slice(-4),
-            idx: e.index,
-            agent: (e as any).agentId ? String((e as any).agentId).slice(0, 4) : '',
-            out: r.usage!.output_tokens,
-            secs: Math.round(secs * 10) / 10,
-            tps: Math.round((r.usage!.output_tokens / secs) * 10) / 10,
-            ttft: first === null ? null : Math.round(first * 10) / 10,
-            usd,
-            dUsd: usd !== null && prev !== null && prev.usd !== null ? usd - prev.usd : null,
-          },
-        ].slice(-200),
-      )
-      const firsts = steps.filter(x => x.first >= 0)
-      if (firsts.length > 0) {
-        const avg = firsts.reduce((x, y) => x + y.first, 0) / firsts.length / 1000
-        await update($, ttft, () => Math.round(avg * 10) / 10)
+    try {
+      const t1 = await $.clock.now()
+      if (gen === sessionGen && t0 !== null && r.usage && r.usage.output_tokens > 0 && t1 > t0) {
+        const firstMs = tFirst !== null && tFirst >= t0 ? tFirst - t0 : -1
+        steps.push({ end: t1, out: r.usage.output_tokens, dur: t1 - t0, first: firstMs })
+        const cut = t1 - 600000
+        while (steps.length > 0 && steps[0]!.end < cut) steps.shift()
+        const out = steps.reduce((x, y) => x + y.out, 0)
+        const dur = steps.reduce((x, y) => x + y.dur, 0)
+        const nextTps = Math.round((out / (dur / 1000)) * 10) / 10
+        const firsts = steps.filter(x => x.first >= 0)
+        const nextTtft =
+          firsts.length > 0 ? Math.round((firsts.reduce((x, y) => x + y.first, 0) / firsts.length / 1000) * 10) / 10 : null
+
+        try {
+          await update($, tps, prev => (gen === sessionGen ? nextTps : prev))
+        } catch {}
+
+        const first = firstMs >= 0 ? firstMs / 1000 : null
+        let usd: number | null = null
+        let u: SessionUsage | null = null
+        const seq = ++snapSeq
+        try {
+          u = await $.session.usage({ breakdown: 'summary' })
+        } catch {}
+        if (gen !== sessionGen) return r
+        if (u !== null) {
+          usd = u.cost ? u.cost.usd : null
+          if (seq >= appliedSnapSeq) {
+            try {
+              await update($, snap, snapUpdater(gen, seq, toSnap(u)))
+            } catch {}
+          }
+        }
+
+        if (gen !== sessionGen) return r
+        const secs = (t1 - t0) / 1000
+        const stepOut = r.usage.output_tokens
+        try {
+          await update($, log, list => {
+            if (gen !== sessionGen) return list
+            let prevUsd = baseUsd
+            for (let i = list.length - 1; i >= 0; i--) {
+              if (list[i]!.usd !== null) {
+                prevUsd = list[i]!.usd
+                break
+              }
+            }
+            const dUsd = usd !== null && prevUsd !== null ? usd - prevUsd : null
+            return [
+              ...list,
+              {
+                at: t1,
+                model: String(e.model).replace(/^claude-/, ''),
+                turn: String(e.turnId).slice(-4),
+                idx: e.index,
+                agent: (e as any).agentId ? String((e as any).agentId).slice(0, 4) : '',
+                out: stepOut,
+                secs: Math.round(secs * 10) / 10,
+                tps: Math.round((stepOut / secs) * 10) / 10,
+                ttft: first === null ? null : Math.round(first * 10) / 10,
+                usd,
+                dUsd,
+              },
+            ].slice(-200)
+          })
+        } catch {}
+
+        if (nextTtft !== null && gen === sessionGen) {
+          try {
+            await update($, ttft, prev => (gen === sessionGen ? nextTtft : prev))
+          } catch {}
+        }
       }
-    }
+    } catch {}
     return r
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop' || e.props.hasSurvey) return next(e)
     const s0 = await read($, snap)
-    if (e.surface !== 'desktop' || e.props.hasSurvey || s0 === null) return next(e)
+    if (s0 === null) return next(e)
     const t0v = await read($, tps)
     const tf0 = await read($, ttft)
     const now = await $.clock.now()
@@ -286,7 +390,7 @@ export const register: Register = on => {
             {cell(7, r.tps.toFixed(1), { weight: 'bold' })}
             {cell(6, r.ttft === null ? '--' : r.ttft.toFixed(1) + 's')}
             {cell(8, r.usd === null ? '--' : r.usd.toFixed(3))}
-            {cell(8, r.dUsd === null ? '--' : '+' + r.dUsd.toFixed(3), { dimColor: true })}
+            {cell(8, r.dUsd === null ? '--' : `${r.dUsd >= 0 ? '+' : ''}${r.dUsd.toFixed(3)}`, { dimColor: true })}
           </Box>
         ))}
       </Box>
