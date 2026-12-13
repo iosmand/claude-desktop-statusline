@@ -376,7 +376,7 @@ export const register: Register = on => {
       const u = clamped / 100
       const fh = clamped > 0 ? Math.max(3, 16 * u) : 0
       const y = (16 - fh).toFixed(2)
-      const h = fh.toFixed(2)
+      const barH = fh.toFixed(2)
       const safeColor = HEX_COLOR_RE.test(c) ? c : '#3FA55B'
       const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '') || 'bar'
       const clipId = `vbar-${safeId}`
@@ -384,7 +384,7 @@ export const register: Register = on => {
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6 16">' +
         `<defs><clipPath id="${clipId}"><rect width="6" height="16" rx="3"/></clipPath></defs>` +
         '<rect width="6" height="16" rx="3" fill="#8a8a85" fill-opacity="0.3"/>' +
-        `<rect x="0" y="${y}" width="6" height="${h}" fill="${safeColor}" clip-path="url(#${clipId})"/>` +
+        `<rect x="0" y="${y}" width="6" height="${barH}" fill="${safeColor}" clip-path="url(#${clipId})"/>` +
         '</svg>'
       return <Svg source={src} alt={`${Math.round(clamped)}% used`} width={6} height={16} />
     }
