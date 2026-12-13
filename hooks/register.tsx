@@ -16,11 +16,22 @@ const clock = (ms: number): string => {
 }
 
 const left = (iso: string | undefined, now: number): [string, string] => {
-  if (!iso || Number.isNaN(Date.parse(iso))) return ['', '']
-  const s = Math.max(0, Math.round((Date.parse(iso) - now) / 1000))
-  if (s >= 86400) return [`${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`, '']
-  if (s >= 3600) return [`${Math.floor(s / 3600)}h`, ` ${Math.floor((s % 3600) / 60)}m`]
-  return [`${Math.floor(s / 60)}m`, '']
+  if (!iso || !Number.isFinite(now)) return ['', '']
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return ['', '']
+  const s = Math.max(0, Math.round((ts - now) / 1000))
+  if (s >= 86400) {
+    const d = Math.floor(s / 86400)
+    const h = Math.floor((s % 86400) / 3600)
+    return [`${d}d`, h > 0 ? ` ${h}h` : '']
+  }
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600)
+    const m = Math.floor((s % 3600) / 60)
+    return [`${h}h`, m > 0 ? ` ${m}m` : '']
+  }
+  if (s >= 60) return [`${Math.floor(s / 60)}m`, '']
+  return [s > 0 ? '<1m' : '0m', '']
 }
 
 const human = (n: number): string => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : `${n}`)
@@ -28,7 +39,10 @@ const human = (n: number): string => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n 
 const label = (kind: string): string =>
   kind === 'five_hour' ? '5h' : kind === 'seven_day' ? '7d' : kind
 
-const color = (p: number): string => {
+type BarColor = '#3FA55B' | '#E0B22E' | '#EF8A2B' | '#E24B4A'
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+
+const color = (p: number): BarColor => {
   if (!Number.isFinite(p)) return '#3FA55B'
   const r = Math.round(p)
   return r < 50 ? '#3FA55B' : r < 70 ? '#E0B22E' : r < 85 ? '#EF8A2B' : '#E24B4A'
@@ -320,23 +334,30 @@ export const register: Register = on => {
       !Number.isFinite(s.ctx.tokens)
         ? 0
         : Math.max(0, Math.min(100, (s.ctx.tokens / s.ctx.window) * 100))
-    const tpsText = t === null ? '--' : String(t)
-    const costText = s.usd === null ? '' : s.usd.toFixed(2)
+    const tpsText = t !== null && Number.isFinite(t) ? t.toFixed(1) : '--'
+    const hasTtft = tf !== null && Number.isFinite(tf)
+    const tfs = hasTtft ? tf.toFixed(1) : '--'
+    const costText = s.usd !== null && Number.isFinite(s.usd) ? s.usd.toFixed(2) : ''
+    const quotaItems = quotas.map(r => {
+      const [hb, hd] = left(r.resetsAt, now)
+      return { r, hb, hd }
+    })
 
     type Spec = { bar: number; reset: boolean; tokens: boolean; tps: boolean; ttft: boolean }
-    const resetLen = (r: { resetsAt?: string }): number => {
-      const [b, d] = left(r.resetsAt, now)
-      return r.resetsAt ? 2 + b.length + d.length : 0
-    }
+    const resetLen = (hb: string, hd: string): number => (hb ? 2 + hb.length + hd.length : 0)
     const est = (sp: Spec): number => {
       // Proportional bold font + gaps: count every child gap and keep a generous safety margin.
       const bar = sp.bar > 0 ? 3 : 0
       const parts: number[] = []
       if (s.ctx !== null) parts.push(3 + 1 + bar + 4 + (sp.tokens ? 1 + human(s.ctx.tokens).length + 1 : 0))
-      for (const r of quotas) parts.push(2 + 1 + bar + 4 + (sp.reset && r.resetsAt ? 1 + resetLen(r) + 2 : 0))
-      if (s.usd !== null) parts.push(2 + costText.length)
+      for (const { hb, hd } of quotaItems) {
+        const rLen = resetLen(hb, hd)
+        parts.push(2 + 1 + bar + 4 + (sp.reset && rLen > 0 ? 1 + rLen + 2 : 0))
+      }
+      if (costText) parts.push(2 + costText.length)
       if (sp.tps) parts.push(2 + 1 + tpsText.length + 1 + 3 + 1)
-      if (sp.ttft) parts.push(4 + 1 + (tf === null ? 2 : String(tf).length) + 3)
+      if (sp.tps && sp.ttft) parts.push(4 + 1 + tfs.length + 3)
+      if (parts.length === 0) return 0
       return Math.ceil((parts.reduce((x, y) => x + y, 0) + 2 * (parts.length - 1) + 2) * 0.78)
     }
     const cols = e.props.bodyColumns - 2
@@ -345,23 +366,26 @@ export const register: Register = on => {
       { bar: 1, reset: true, tokens: true, tps: true, ttft: false },
       { bar: 1, reset: true, tokens: false, tps: true, ttft: false },
       { bar: 1, reset: false, tokens: false, tps: true, ttft: false },
-      { bar: 0, reset: true, tokens: true, tps: true, ttft: true },
-      { bar: 0, reset: true, tokens: false, tps: true, ttft: false },
       { bar: 0, reset: false, tokens: false, tps: true, ttft: false },
       { bar: 0, reset: false, tokens: false, tps: false, ttft: false },
     ]
     const sp: Spec = specs.find(x => est(x) <= cols) ?? specs[specs.length - 1]!
 
-    const vbar = (pct: number, c: string) => {
+    const vbar = (id: string, pct: number, c: BarColor) => {
       if (sp.bar === 0 || !Svg) return null
       const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0
       const u = clamped / 100
       const fh = clamped > 0 ? Math.max(3, 16 * u) : 0
+      const y = (16 - fh).toFixed(2)
+      const h = fh.toFixed(2)
+      const safeColor = HEX_COLOR_RE.test(c) ? c : '#3FA55B'
+      const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '') || 'bar'
+      const clipId = `vbar-${safeId}`
       const src =
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6 16">' +
-        '<defs><clipPath id="t"><rect width="6" height="16" rx="3"/></clipPath></defs>' +
+        `<defs><clipPath id="${clipId}"><rect width="6" height="16" rx="3"/></clipPath></defs>` +
         '<rect width="6" height="16" rx="3" fill="#8a8a85" fill-opacity="0.3"/>' +
-        '<rect x="0" y="' + (16 - fh) + '" width="6" height="' + fh + '" fill="' + c + '" clip-path="url(#t)"/>' +
+        `<rect x="0" y="${y}" width="6" height="${h}" fill="${safeColor}" clip-path="url(#${clipId})"/>` +
         '</svg>'
       return <Svg source={src} alt={`${Math.round(clamped)}% used`} width={6} height={16} />
     }
@@ -373,38 +397,38 @@ export const register: Register = on => {
       cards.push(
         <Box key="ctx" gap={1} alignItems="center" flexGrow={1} flexShrink={0}>
           <Text weight="bold" color="subtle">ctx</Text>
-          {vbar(cp, cc)}
+          {vbar('ctx', cp, cc)}
           <Text weight="bold" color={cc} tabular>{cpRound}%</Text>
           {sp.tokens ? <Text dimColor size="footnote">{human(s.ctx.tokens)}</Text> : null}
         </Box>,
       )
     }
-    for (const r of quotas) {
+    for (const { r, hb, hd } of quotaItems) {
       const rp = Number.isFinite(r.percentUsed) ? Math.max(0, r.percentUsed) : 0
       const rpRound = Math.round(rp)
       const c = color(rpRound)
-      const [hb, hd] = left(r.resetsAt, now)
       cards.push(
         <Box key={r.kind} gap={1} alignItems="center" flexGrow={1} flexShrink={0}>
           <Text weight="bold" color="subtle">{label(r.kind)}</Text>
-          {vbar(rp, c)}
+          {vbar(r.kind, rp, c)}
           <Text weight="bold" color={c} tabular>{rpRound}%</Text>
-          {sp.reset && r.resetsAt ? (
+          {sp.reset && hb ? (
             <Text size="footnote">
               <Text dimColor>{'\u21BB'} </Text>
               <Text weight="bold">{hb}</Text>
-              <Text dimColor>{hd}</Text>
+              {hd ? <Text dimColor>{hd}</Text> : null}
             </Text>
           ) : null}
         </Box>,
       )
     }
-    if (s.usd !== null) {
+    if (costText) {
+      const [costWhole = '', costFrac = ''] = costText.split('.')
       cards.push(
-        <Box key="usd" gap={1} alignItems="center">
+        <Box key="usd" gap={1} alignItems="center" flexShrink={0}>
           <Text tabular>
-            <Text weight="bold">${costText.split('.')[0]}</Text>
-            <Text dimColor>.{costText.split('.')[1]}</Text>
+            <Text weight="bold">${costWhole}</Text>
+            <Text dimColor>.{costFrac}</Text>
           </Text>
         </Box>,
       )
@@ -413,25 +437,27 @@ export const register: Register = on => {
       const gauge =
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#9a9a94" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 12.5a6.5 6.5 0 1 1 11 0"/><path d="M8 9.5l3-3.5"/></svg>'
       cards.push(
-        <Box key="tps" gap={1} alignItems="center">
+        <Box key="tps" gap={1} alignItems="center" flexShrink={0}>
           {Svg ? <Svg source={gauge} alt="speed" width={14} height={14} /> : <Text dimColor>{'\u25D4'}</Text>}
           <Text weight="bold" tabular>{tpsText}</Text>
           <Text dimColor size="footnote">t/s</Text>
         </Box>,
       )
       if (sp.ttft) {
-        const tfs = tf === null ? '--' : tf.toFixed(1)
+        const [tfWhole = '--', tfFrac = ''] = tfs.split('.')
         cards.push(
-          <Box key="ttft" gap={1} alignItems="center">
+          <Box key="ttft" gap={1} alignItems="center" flexShrink={0}>
             <Text weight="bold" color="subtle">ttft</Text>
             <Text tabular>
-              <Text weight="bold">{tfs.split('.')[0]}</Text>
-              <Text dimColor>{tf === null ? '' : `.${tfs.split('.')[1]}s`}</Text>
+              <Text weight="bold">{tfWhole}</Text>
+              {hasTtft ? <Text dimColor>.{tfFrac}s</Text> : null}
             </Text>
           </Box>,
         )
       }
     }
+
+    if (cards.length === 0) return next(e)
 
     return (
       <Box gap={2} paddingX={1} alignItems="center" width="100%">
